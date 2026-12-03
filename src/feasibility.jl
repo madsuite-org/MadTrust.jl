@@ -91,7 +91,10 @@ function check_feasibility!(solver::TrustSolver{T}) where {T}
         enter_feasibility!(solver, theta)
     end
     # in the feasibility phase, from its first iterate on: at a stationary point of ‖c‖ the
-    # step is zero
+    # step is zero. The scaling D of the stationarity is that of K_P, which a primal-dual step
+    # leaves unfactorized.
+    status = ensure_projection!(solver)
+    status == REGULAR || return status
     infeasibility_stationarity(solver) <= opt.tol && return INFEASIBLE_PROBLEM_DETECTED
     return REGULAR
 end
@@ -104,12 +107,13 @@ One iteration of the feasibility phase: a Byrd–Omojokun step on the model
 ½‖c + J d‖² + ½ dᵀC d,   C = Σᵢ cᵢ ∇²cᵢ,
 ```
 the second-order model of `½‖c(u + d)‖²`. Its normal step `v` is the dogleg step of the
-regular phase, which minimizes the first term, shortened to the minimizer of the whole model
-along `v` when `C` has positive curvature along `v`. On the null space of `J` only the second
-term changes, and the tangential step minimizes it with the projected conjugate gradient
-(zero gradient and multipliers, Hessian `C` from `eval_lag_hess_wrapper!` with `y = c` and no
-objective). Trial steps are computed in a shrinking trust region until the ratio of the actual
-to the predicted decrease of `½‖c‖²` is at least `η`. On entry, the projection matrix is
+regular phase, which minimizes the first term, with its parts on the variables and on the
+slacks shortened to the minimizer of the whole model (`shorten_normal_step!`). On the null
+space of `J` only the second term changes, and the tangential step minimizes it with the
+projected conjugate gradient (zero gradient and multipliers, Hessian `C` from
+`eval_lag_hess_wrapper!` with `y = c` and no objective). The slacks of each trial point are
+then moved toward their constraints (`reset_slacks!`). Trial steps are computed in a shrinking
+trust region until the ratio of the actual to the predicted decrease of `½‖c‖²` is at least `η`. On entry, the projection matrix is
 factorized at the current iterate. Return `RESTORATION_FAILED` when the step falls below the
 resolution of the iterate.
 
@@ -160,6 +164,7 @@ function feasibility_step!(solver::TrustSolver{T}) where {T}
             pred = half_c2 - norm(ws.c_lin)^2 / 2 - dot(d, ws.Hv) / 2
             full(solver.x_trial) .= full(solver.x) .+ d
             eval_cons_wrapper!(solver, solver.c_trial, solver.x_trial)
+            reset_slacks!(solver)
             ratio = if is_valid(solver.c_trial) && pred + slack > zero(T)
                 (half_c2 - norm(solver.c_trial)^2 / 2 + slack) / (pred + slack)
             else
@@ -189,16 +194,91 @@ function feasibility_step!(solver::TrustSolver{T}) where {T}
     return status
 end
 
-# Scale the normal step v by t = argmin ½‖c + t J v‖² + ½ t² vᵀC v when t < 1 (positive
-# curvature along v). Uses ws.Hv and ws.c_lin as buffers.
+"""
+    reset_slacks!(solver::TrustSolver)
+
+Move each slack of the trial point `x_trial` toward the value of its constraint, `s = g(x)`,
+within the fraction to the boundary `τ` from the current iterate, and update `c_trial = g(x) - s`
+accordingly. For a fixed `x`, the feasibility problem is separable in the slacks, and this is
+its exact minimizer over each slack: it decreases every `|cᵢ|` of an inequality. This is the
+slack reset of NITRO (Byrd, Hribar & Nocedal, 1999), restricted to the feasibility phase.
+
+The step itself moves a slack slowly when the scaled Jacobian of the variables dominates the
+one of the slack: on x₁² + x₂² ≤ -1, from x ≈ 3e-5 and a slack at 2.6e-5 from its bound, the
+slack took a share of the step that decreased with its distance to the bound, and the phase
+did not end in 300 iterations.
+"""
+function reset_slacks!(solver::TrustSolver{T}) where {T}
+    tau = solver.tau
+    cs = view(solver.c_trial, solver.ind_ineq)
+    st = slack(solver.x_trial)
+    s, sl, su = slack(solver.x), slack(solver.xl), slack(solver.xu)
+    cs .+= st # g(x) on the rows of the inequalities
+    st .= clamp.(cs, s .- tau .* (s .- sl), s .+ tau .* (su .- s))
+    cs .-= st
+    return
+end
+
+"""
+    shorten_normal_step!(solver::TrustSolver)
+
+Scale the normal step `v = [vₓ; vₛ]` of the feasibility phase, on the variables and on the
+slacks, by the minimizer `(a, b) ∈ [0, 1]²` of the model
+```
+½‖c + J(a vₓ + b vₛ)‖² + ½ a² vₓᵀC vₓ,
+```
+when `vₓᵀC vₓ` makes it convex; otherwise keep `v`. `C = Σ cᵢ∇²cᵢ` is zero on the slacks, since
+the constraints `c(x) - s` are linear in them, so that `vₓᵀC vₓ = vᵀC v`. Uses `ws.Hv`,
+`ws.c_lin` and `ws.scaled` as buffers.
+
+Without inequality constraints, this is the minimizer along `v`. With them, one factor along
+`v` was set by the curvature of the variables and shrank the slacks as well: on x₁² + x₂² ≤ -1,
+from x ≈ 3e-5 and a slack at 2.6e-5 from its bound, the steps moved the slack by 1e-4 of its
+distance to the bound and the phase did not end in 300 iterations.
+"""
 function shorten_normal_step!(solver::TrustSolver{T}) where {T}
     ws = solver.ws
-    mul_hess_blk!(ws.Hv, solver.kkt, ws.v)
-    jprod!(ws.c_lin, solver.kkt_proj, ws.v)
-    curvature = dot(ws.c_lin, ws.c_lin) + dot(ws.v, ws.Hv)
-    slope = dot(solver.c, ws.c_lin)
-    if curvature > zero(T) && -slope < curvature
-        ws.v .*= max(-slope, zero(T)) / curvature
-    end
+    ns = length(solver.ind_ineq)
+    nx = solver.n - ns
+    v = ws.v
+    vs = view(v, (nx + 1):solver.n)
+    mul_hess_blk!(ws.Hv, solver.kkt, v) # C v: zero on the slacks
+    kappa = dot(v, ws.Hv)
+    # p = J vₓ in c_lin; J vₛ = -vₛ on the rows of the inequalities
+    copyto!(ws.scaled, v)
+    view(ws.scaled, (nx + 1):solver.n) .= zero(T)
+    jprod!(ws.c_lin, solver.kkt_proj, ws.scaled)
+    cs = view(solver.c, solver.ind_ineq)
+    ps = view(ws.c_lin, solver.ind_ineq)
+    a, b = box_minimizer(
+        dot(ws.c_lin, ws.c_lin) + kappa, -dot(ps, vs), dot(vs, vs),
+        dot(solver.c, ws.c_lin), -dot(cs, vs),
+    )
+    view(v, 1:nx) .*= a
+    vs .*= b
     return
+end
+
+# Minimizer (a, b) ∈ [0, 1]² of ½ [a b] [haa hab; hab hbb] [a; b] + ga a + gb b when the matrix is
+# positive semidefinite, and (1, 1) otherwise. The minimizer lies inside the box or on one of its
+# edges, each a minimization in one variable.
+function box_minimizer(haa::T, hab::T, hbb::T, ga::T, gb::T) where {T}
+    (haa >= zero(T) && hbb >= zero(T) && haa * hbb >= hab^2) || return (one(T), one(T))
+    model(a, b) = (haa * a^2 + 2 * hab * a * b + hbb * b^2) / 2 + ga * a + gb * b
+    # a variable with no curvature in the model takes its full step on the other edges
+    argmin_a(b) = haa > zero(T) ? clamp(-(ga + hab * b) / haa, zero(T), one(T)) : one(T)
+    argmin_b(a) = hbb > zero(T) ? clamp(-(gb + hab * a) / hbb, zero(T), one(T)) : one(T)
+    best = (argmin_a(one(T)), one(T))
+    for (a, b) in ((argmin_a(zero(T)), zero(T)), (one(T), argmin_b(one(T))), (zero(T), argmin_b(zero(T))))
+        model(a, b) < model(best...) && (best = (a, b))
+    end
+    det = haa * hbb - hab^2
+    if det > zero(T)
+        a = (hab * gb - hbb * ga) / det
+        b = (hab * ga - haa * gb) / det
+        if zero(T) <= a <= one(T) && zero(T) <= b <= one(T) && model(a, b) < model(best...)
+            best = (a, b)
+        end
+    end
+    return best
 end

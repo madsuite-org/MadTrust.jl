@@ -9,6 +9,7 @@ tol                      | `get_tolerance(T, kkt_system)` | tolerance on the sca
 kkt\\_system             | `SparseKKTSystem`    | KKT system of both the projection matrix and the primal-dual matrix
 linear\\_solver          | `default_sparse_solver(nlp)` | linear solver (`MumpsSolver` once MadNLP is loaded)
 iterator                 | `RichardsonIterator` | iterative refinement of the linear solves
+algorithm                | `:direct`            | `:direct`: primal-dual line-search steps that fall back to trust-region steps (Knitro's Interior/Direct); `:cg`: trust-region steps only (Knitro's Interior/CG)
 print\\_level            | `INFO`               | verbosity
 rethrow\\_error          | true                 | rethrow the errors caught during the solve
 acceptable\\_tol, acceptable\\_iter | 1e-6, 15  | stop after `acceptable_iter` consecutive iterates within `acceptable_tol`
@@ -37,6 +38,9 @@ cg\\_tol                 | 0.01                 | the CG stops when ‖r‖ ≤ 
 feasibility\\_stall\\_iter | 10                 | the feasibility phase starts after this many iterations in which ‖c‖ does not decrease by the factor `feasibility_stall_factor`
 feasibility\\_stall\\_factor | 0.9              | decrease of ‖c‖ that resets the count of stalled iterations
 feasibility\\_exit\\_factor | 0.1               | the feasibility phase ends when ‖c‖ falls below this fraction of its value at the start of the phase
+bar\\_maxrefactor       | 0                    | `:direct`: refactorizations of the primal-dual matrix with a larger Hessian perturbation δ_w when its inertia is wrong, before falling back to a trust-region step (Knitro's `bar_maxrefactor`)
+bar\\_maxbacktrack      | 3                    | `:direct`: backtracks of the line search before falling back to a trust-region step (Knitro's `bar_maxbacktrack`)
+bar\\_directinterval    | 1                    | `:direct`: after a fallback, the solver takes trust-region steps for this many iterations before it tries a primal-dual step again
 default\\_primal\\_regularization | 0           | primal regularization of the primal-dual matrix
 default\\_dual\\_regularization | 1e-10         | dual regularization δ_c of both matrices (scaled with the precision); in the projection matrix, δ_c min(1, (JD²Jᵀ)ᵢᵢ) on row i
 """
@@ -50,6 +54,9 @@ default_regularization(::Type{T}) where {T} =
     kkt_system::Type
     linear_solver::Type
     iterator::Type = RichardsonIterator
+    # Knitro's algorithm option: :direct (Interior/Direct, Waltz, Morales, Nocedal & Orban,
+    # 2006) or :cg (Interior/CG, Byrd, Hribar & Nocedal, 1999)
+    algorithm::Symbol = :direct
     # Output
     output_file::String = ""
     print_level::LogLevels = INFO
@@ -92,6 +99,10 @@ default_regularization(::Type{T}) where {T} =
     feasibility_stall_iter::Int = 10
     feasibility_stall_factor::T = T(0.9)
     feasibility_exit_factor::T = T(0.1)
+    # Primal-dual steps (algorithm = :direct)
+    bar_maxrefactor::Int = 0
+    bar_maxbacktrack::Int = 3
+    bar_directinterval::Int = 1
     # Regularization. MadCore's set_aug_diagonal! reads these two fields. With δ_c > 0, the
     # projection matrix [D⁻² Jᵀ; J -Δ_c] is quasi-definite (Δ_c = δ_c min(1, diag(JD²Jᵀ)),
     # set_projection_diagonal!): it has an LDLᵀ factorization in
@@ -125,6 +136,9 @@ function load_trust_options(nlp::AbstractNLPModel{T}; options...) where {T}
 
     opt_trust = TrustOptions{T}(nlp; primary...)
     linear_solver_options = set_options!(opt_trust, others)
+    if !(opt_trust.algorithm in (:direct, :cg))
+        error("Unknown algorithm $(repr(opt_trust.algorithm)): use :direct or :cg.")
+    end
     opt_linear_solver = default_options(nlp, opt_trust.kkt_system, opt_trust.linear_solver)
     iterator_options = set_options!(opt_linear_solver, linear_solver_options)
     opt_iterator = default_options(opt_trust.iterator, opt_trust.tol)

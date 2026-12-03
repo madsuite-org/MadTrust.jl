@@ -44,9 +44,11 @@ Interior-point method with Byrd–Omojokun trust-region steps for the nonlinear 
 The solver holds two KKT systems built on the same callback:
 - `kkt_proj`, the projection matrix `K_P = [D⁻² Jᵀ; J -Δ_c]`. Its Hessian block is never
   evaluated and stays zero. It gives the least-squares multipliers, the normal step and the
-  projections of the conjugate gradient.
-- `kkt`, the primal-dual matrix `K_PD = [W+Σ Jᵀ; J -δ_c I]`. It holds the Hessian of the
-  Lagrangian, for the Hessian-vector products of the conjugate gradient.
+  projections of the conjugate gradient. The Jacobian is evaluated into it.
+- `kkt`, the primal-dual matrix `K_PD = [W+Σ+δ_w I Jᵀ; J -Δ_c]`. It holds the Hessian of
+  the Lagrangian, for the Hessian-vector products of the conjugate gradient, and with
+  `algorithm = :direct` it is factorized for the primal-dual steps (`direct.jl`), with a copy
+  of the Jacobian of `kkt_proj` and the dual regularization `Δ_c` of `kkt_proj`.
 
 The fields shared with `MadNLPSolver` have the same names, so the helpers of MadCore
 (callbacks, statistics, logging) apply to `TrustSolver` as they are.
@@ -131,7 +133,18 @@ mutable struct TrustSolver{
     norm_d::T # ‖D⁻¹ d‖ of the last trial step
     cg_iter::Int # CG iterations of the last step, over all its trials
     cg_total::Int # CG iterations of the solve
-    n_trial::Int # trial steps of the last step
+    n_trial::Int # trial steps of the last step, or trial points of its line search
+    step_type::Char # the last step: 'd' primal-dual, 'c' trust region, 'f' trust region after a failed primal-dual step
+
+    # Primal-dual steps (direct.jl)
+    proj_ready::Bool # kkt_proj is factorized at the current iterate, and y holds its least-squares multipliers
+    direct_wait::Int # trust-region iterations left before the next primal-dual step
+    alpha::T # primal step length of the last primal-dual step
+    alpha_z::T # step length of the bound multipliers
+    del_w::T # Hessian perturbation δ_w of the primal-dual matrix
+    del_w_last::T # last nonzero δ_w
+    direct_cnt::Int # primal-dual steps of the solve
+    fallback_cnt::Int # failed primal-dual steps of the solve
 
     # Feasibility phase (feasibility.jl)
     feasibility::Bool # in the feasibility phase
@@ -234,7 +247,8 @@ function TrustSolver(nlp::AbstractNLPModel{T, VT}; kwargs...) where {T, VT}
         cb.ind_ineq, cb.ind_fixed, ind_lb, ind_ub, cb.ind_llb, cb.ind_uub,
         x_lr, x_ur, xl_r, xu_r, zl_r, zu_r,
         zero(T), zero(T), zero(T), zero(T),
-        zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), 0, 0, 0,
+        zero(T), zero(T), zero(T), zero(T), zero(T), zero(T), 0, 0, 0, ' ',
+        false, 0, zero(T), zero(T), zero(T), zero(T), 0, 0,
         false, zero(T), T(Inf), 0,
         INITIAL,
     )

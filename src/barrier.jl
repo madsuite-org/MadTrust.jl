@@ -157,8 +157,10 @@ function update_barrier!(solver::TrustSolver{T}) where {T}
     # Without bounds, μ changes neither the problem nor the multipliers.
     if decreased && solver.nlb + solver.nub > 0
         solver.delta = max(solver.delta, opt.delta)
-        # the multipliers estimate ∇φ_μ, which changes with μ
-        update_multipliers!(solver)
+        # The least-squares multipliers estimate ∇φ_μ, which changes with μ. After a
+        # primal-dual step, the multipliers are those of the step, as in Ipopt, and K_P is not
+        # factorized.
+        solver.proj_ready && update_multipliers!(solver)
     end
     return
 end

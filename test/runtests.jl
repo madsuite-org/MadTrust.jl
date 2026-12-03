@@ -14,6 +14,8 @@ module MadNLPTestsInstances
 end
 
 const SOLVERS = (LDLSolver, MumpsSolver)
+# :direct is the Interior/Direct hybrid, :cg the trust-region steps alone (Interior/CG)
+const ALGORITHMS = (:direct, :cg)
 
 @testset "MadTrust" begin
     @testset "Solver fields match the MadCore getters" begin
@@ -22,7 +24,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
         for name in (
                 :x, :y, :zl, :zu, :xl, :xu, :f, :c, :jacl, :rhs, :d, :p, :_w1, :_w4, :kkt, :cb,
                 :cnt, :opt, :logger, :iterator, :status, :inf_pr, :inf_du, :inf_compl, :inf_compl_mu,
-                :mu, :tau,
+                :mu, :tau, :alpha, :alpha_z, :del_w, :del_w_last,
             )
             @test name in shared
         end
@@ -34,6 +36,10 @@ const SOLVERS = (LDLSolver, MumpsSolver)
         )
     end
 
+    @testset "Unknown algorithm" begin
+        @test_throws "Unknown algorithm" TrustSolver(HS71(); algorithm = :foo, linear_solver = LDLSolver)
+    end
+
     @testset "Default sparse solver is DummySolver" begin
         @test_throws "No sparse linear solver is selected" TrustSolver(HS71(); print_level = MadTrust.ERROR)
     end
@@ -41,9 +47,11 @@ const SOLVERS = (LDLSolver, MumpsSolver)
     for linear_solver in SOLVERS
         @testset "$linear_solver" begin
             opts = (; linear_solver, print_level = MadTrust.ERROR)
+            # the tests of the trust-region step itself
+            cg = (; opts..., algorithm = :cg)
 
-            @testset "Starting point is optimal ($T)" for T in (Float32, Float64)
-                stats = madtrust(QuadEq(T); opts...)
+            @testset "Starting point is optimal ($T, $algorithm)" for T in (Float32, Float64), algorithm in ALGORITHMS
+                stats = madtrust(QuadEq(T); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.iter == 0
                 @test stats.solution ≈ T[1, 1]
@@ -58,7 +66,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             end
 
             @testset "Initialization (HS71)" begin
-                solver = TrustSolver(HS71(); max_iter = 0, opts...)
+                solver = TrustSolver(HS71(); max_iter = 0, cg...)
                 stats = MadTrust.solve!(solver)
                 @test stats.status == MadTrust.MAXIMUM_ITERATIONS_EXCEEDED
                 @test stats.iter == 0
@@ -77,7 +85,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             end
 
             @testset "Projection matrix (HS71)" begin
-                solver = TrustSolver(HS71(); max_iter = 0, opts...)
+                solver = TrustSolver(HS71(); max_iter = 0, cg...)
                 MadTrust.solve!(solver)
                 kkt = solver.kkt_proj
                 u, l, h = MadTrust.full(solver.x), MadTrust.full(solver.xl), MadTrust.full(solver.xu)
@@ -108,7 +116,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             end
 
             @testset "Byrd–Omojokun step ($name, Δ = $delta)" for name in ("HS39", "HS40"), delta in (1.0, 0.05)
-                solver = TrustSolver(hs_equality(name); opts...)
+                solver = TrustSolver(hs_equality(name); cg...)
                 MadTrust.initialize!(solver)
                 solver.delta = delta
                 MadTrust.prepare_step!(solver)
@@ -129,7 +137,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             end
 
             @testset "Interior step (HS71, Δ = $delta)" for delta in (10.0, 1.0, 0.05)
-                solver = TrustSolver(HS71(); opts...)
+                solver = TrustSolver(HS71(); cg...)
                 MadTrust.initialize!(solver)
                 solver.delta = delta
                 MadTrust.prepare_step!(solver)
@@ -158,7 +166,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             end
 
             @testset "Bound multipliers (HS71)" begin
-                solver = TrustSolver(HS71(); max_iter = 3, opts...)
+                solver = TrustSolver(HS71(); max_iter = 3, cg...)
                 MadTrust.solve!(solver)
                 u, l, h = MadTrust.full(solver.x), MadTrust.full(solver.xl), MadTrust.full(solver.xu)
                 zl, zu = MadTrust.full(solver.zl), MadTrust.full(solver.zu)
@@ -180,21 +188,23 @@ const SOLVERS = (LDLSolver, MumpsSolver)
                 @test norm(res[inactive], Inf) <= 1.0e-10 * max(1, norm(f, Inf))
             end
 
-            @testset "$name" for name in sort(collect(keys(HS_EQUALITY)))
-                stats = madtrust(hs_equality(name); opts...)
+            @testset "$name ($algorithm)" for name in sort(collect(keys(HS_EQUALITY))), algorithm in ALGORITHMS
+                stats = madtrust(hs_equality(name); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.objective ≈ hs_optimal_value(name) atol = 1.0e-6
                 @test stats.iter <= 25
             end
 
-            @testset "$name (Float32)" for name in ("HS6", "HS7", "HS26", "HS28", "HS39", "HS40")
-                stats = madtrust(hs_equality(name, Float32); opts...)
+            # In Float32, tol = 1e-3 bounds ‖c‖∞, and the objective is accurate to |yᵀc|: the
+            # primal-dual steps stop on HS7 at ‖c‖∞ = 5e-4, with |yᵀc| = 1.5e-4.
+            @testset "$name (Float32, $algorithm)" for name in ("HS6", "HS7", "HS26", "HS28", "HS39", "HS40"), algorithm in ALGORITHMS
+                stats = madtrust(hs_equality(name, Float32); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
-                @test stats.objective ≈ hs_optimal_value(name) atol = 1.0e-4
+                @test stats.objective ≈ hs_optimal_value(name) atol = 1.0e-3
             end
 
-            @testset "$name" for name in sort(collect(keys(HS_BOUNDS)))
-                stats = madtrust(hs_bounds(name); opts...)
+            @testset "$name ($algorithm)" for name in sort(collect(keys(HS_BOUNDS))), algorithm in ALGORITHMS
+                stats = madtrust(hs_bounds(name); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 fstar = hs_bounds_optimal_value(name)
                 @test stats.objective ≈ fstar atol = 1.0e-6 * max(1, abs(fstar))
@@ -204,20 +214,25 @@ const SOLVERS = (LDLSolver, MumpsSolver)
             # In Float32, tol = 1e-3: the objective is accurate to the complementarity. With
             # LDLFactorizations, HS100 needs a larger dual regularization of the projection
             # matrix from iteration 6 on (factorize_at_iterate!).
-            @testset "$name (Float32)" for name in sort(collect(keys(HS_BOUNDS)))
-                stats = madtrust(hs_bounds(name, Float32); opts...)
+            @testset "$name (Float32, $algorithm)" for name in sort(collect(keys(HS_BOUNDS))), algorithm in ALGORITHMS
+                stats = madtrust(hs_bounds(name, Float32); opts..., algorithm)
                 fstar = hs_bounds_optimal_value(name)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.objective ≈ fstar atol = 2.0e-3 * max(1, abs(fstar))
             end
 
-            @testset "Robustness: $name ($T)" for name in sort(collect(keys(ROBUSTNESS))), T in (Float32, Float64)
+            @testset "Robustness: $name ($T, $algorithm)" for name in sort(collect(keys(ROBUSTNESS))), T in (Float32, Float64), algorithm in ALGORITHMS
                 expected = robustness_expected(name)
-                stats = madtrust(robustness(name, T); max_iter = 300, opts...)
+                stats = madtrust(robustness(name, T); max_iter = 300, opts..., algorithm)
                 if expected === :infeasible
                     @test stats.status == MadTrust.INFEASIBLE_PROBLEM_DETECTED
                 elseif expected === :diverging
                     @test stats.status == MadTrust.DIVERGING_ITERATES
+                elseif name == "eigmina" && T == Float32 && algorithm === :direct
+                    # At μ = 0.1, the primal-dual steps take x₁₀₁ to 5e-7 from its bound 1, where
+                    # Float32 cannot resolve the gaps any more. MadNLP fails in the same way
+                    # (SEARCH_DIRECTION_BECOMES_TOO_SMALL), and Interior/CG solves it.
+                    @test_broken stats.status == MadTrust.SOLVE_SUCCEEDED
                 else
                     @test stats.status == MadTrust.SOLVE_SUCCEEDED
                     atol = T == Float32 ? 2.0e-3 : 1.0e-6
@@ -225,8 +240,8 @@ const SOLVERS = (LDLSolver, MumpsSolver)
                 end
             end
 
-            @testset "Feasibility phase (x₁² + x₂² ≤ -1)" begin
-                solver = TrustSolver(robustness("infeasible_inequality"); max_iter = 300, opts...)
+            @testset "Feasibility phase (x₁² + x₂² ≤ -1, $algorithm)" for algorithm in ALGORITHMS
+                solver = TrustSolver(robustness("infeasible_inequality"); max_iter = 300, opts..., algorithm)
                 stats = MadTrust.solve!(solver)
                 @test stats.status == MadTrust.INFEASIBLE_PROBLEM_DETECTED
                 # the phase started, and ended at a stationary point of ‖c‖: x = 0
@@ -237,7 +252,7 @@ const SOLVERS = (LDLSolver, MumpsSolver)
 
             @testset "Dual regularization of the projection matrix (redundant)" begin
                 # J has two equal rows: K_P is nonsingular thanks to Δ_c, whatever its size
-                solver = TrustSolver(robustness("redundant"); opts...)
+                solver = TrustSolver(robustness("redundant"); cg...)
                 stats = MadTrust.solve!(solver)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test solver.delta_c >= solver.opt.default_dual_regularization
@@ -245,13 +260,13 @@ const SOLVERS = (LDLSolver, MumpsSolver)
                 @test y[1] ≈ y[2] rtol = 1.0e-6 # the least-squares multipliers split the load
             end
 
-            @testset "MadNLPTests instances ($T)" for T in (Float32, Float64)
+            @testset "MadNLPTests instances ($T, $algorithm)" for T in (Float32, Float64), algorithm in ALGORITHMS
                 # in Float32, the complementarity is 1e-3 on each of the bounds
                 atol = T == Float32 ? 1.0e-2 : 1.0e-6
-                stats = madtrust(MadNLPTestsInstances.HS15Model(; T); opts...)
+                stats = madtrust(MadNLPTestsInstances.HS15Model(; T); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.objective ≈ 306.5 rtol = atol
-                stats = madtrust(MadNLPTestsInstances.HS15Model(; T, x0 = T[1, 1]); opts...)
+                stats = madtrust(MadNLPTestsInstances.HS15Model(; T, x0 = T[1, 1]); opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.objective ≈ 306.5 rtol = atol
                 # convex QPs, with their optimal value from MadNLP
@@ -263,17 +278,86 @@ const SOLVERS = (LDLSolver, MumpsSolver)
                     qp = MadNLPTestsInstances.DenseDummyQP(
                         zeros(T, n); m, fixed_variables = fixed, equality_cons = eq,
                     )
-                    stats = madtrust(qp; opts...)
+                    solver = TrustSolver(qp; opts..., algorithm)
+                    stats = MadTrust.solve!(solver)
                     @test stats.status == MadTrust.SOLVE_SUCCEEDED
-                    @test stats.objective ≈ fstar atol = atol * max(1, abs(fstar))
+                    # By weak duality, the objective of a convex QP is within the duality gap
+                    # Σ z (x - l) + Σ z (u - x) of the optimum. The stopping test bounds each
+                    # term, not their sum: in Float32 on the QP with n = 100 and 220 bounds,
+                    # the primal-dual steps (and MadNLP) stop at f = -0.0844, gap 0.067.
+                    gap = dot(solver.zl_r, solver.x_lr .- solver.xl_r) +
+                        dot(solver.zu_r, solver.xu_r .- solver.x_ur)
+                    gap /= solver.cb.obj_scale[]
+                    @test stats.objective ≈ fstar atol = gap + atol * max(1, abs(fstar))
                 end
             end
 
-            @testset "Unconstrained (Rosenbrock)" begin
+            @testset "Primal-dual step (HS71)" begin
+                solver = TrustSolver(HS71(); opts...)
+                MadTrust.initialize!(solver)
+                # with bounds, K_P is factorized only when a trust-region step needs it
+                @test !solver.proj_ready
+                @test MadTrust.factorize_primal_dual!(solver)
+                kkt = solver.kkt
+                @test kkt.jac_com == solver.kkt_proj.jac_com # the Jacobian is copied into K_PD
+                @test solver.del_w == 0
+                MadTrust.set_aug_rhs!(solver, kkt, solver.c, solver.mu)
+                @test MadTrust.solve_refine_wrapper!(solver.d, solver, solver.p, solver._w1)
+                J, c, mu = kkt.jac_com, solver.c, solver.mu
+                d = solver.d
+                dx = MadTrust.primal(d)
+                # the Newton step satisfies the linearized constraints, up to the dual
+                # regularization, and the linearized complementarity of the bounds
+                @test norm(J * dx .+ c, Inf) <= 1.0e-8 * norm(c, Inf)
+                u, l, h = MadTrust.full(solver.x), MadTrust.full(solver.xl), MadTrust.full(solver.xu)
+                zl, zu = MadTrust.full(solver.zl), MadTrust.full(solver.zu)
+                lb, ub = solver.ind_lb, solver.ind_ub
+                @test zl[lb] .* dx[lb] .+ (u[lb] .- l[lb]) .* MadTrust.dual_lb(d) ≈ mu .- (u[lb] .- l[lb]) .* zl[lb]
+                @test -zu[ub] .* dx[ub] .+ (h[ub] .- u[ub]) .* MadTrust.dual_ub(d) ≈ mu .- (h[ub] .- u[ub]) .* zu[ub]
+            end
+
+            @testset "Primal-dual steps only on a convex QP" begin
+                qp = MadNLPTestsInstances.DenseDummyQP(zeros(10); m = 5)
+                solver = TrustSolver(qp; opts...)
+                stats = MadTrust.solve!(solver)
+                @test stats.status == MadTrust.SOLVE_SUCCEEDED
+                @test solver.direct_cnt == stats.iter
+                @test solver.fallback_cnt == 0
+                @test solver.cg_total == 0
+            end
+
+            @testset "Fallback to trust-region steps (HS7)" begin
+                # the reduced Hessian is indefinite at x₀: the first primal-dual step is
+                # rejected, then primal-dual steps resume
+                solver = TrustSolver(hs_equality("HS7"); opts...)
+                stats = MadTrust.solve!(solver)
+                @test stats.status == MadTrust.SOLVE_SUCCEEDED
+                @test solver.fallback_cnt >= 1
+                @test solver.direct_cnt >= 1
+                @test solver.cg_total > 0
+                # after a fallback, bar_directinterval iterations of trust-region steps
+                solver = TrustSolver(hs_equality("HS7"); bar_directinterval = 1000, opts...)
+                stats = MadTrust.solve!(solver)
+                @test stats.status == MadTrust.SOLVE_SUCCEEDED
+                @test solver.fallback_cnt == 1
+                @test solver.direct_cnt == 0
+                # with refactorizations, a Hessian perturbation fixes the inertia instead
+                solver = TrustSolver(hs_equality("HS7"); bar_maxrefactor = 10, opts...)
+                stats = MadTrust.solve!(solver)
+                @test stats.status == MadTrust.SOLVE_SUCCEEDED
+                @test solver.del_w_last > 0
+                # the trust-region steps alone never factorize the primal-dual matrix
+                solver = TrustSolver(hs_equality("HS7"); cg...)
+                stats = MadTrust.solve!(solver)
+                @test stats.status == MadTrust.SOLVE_SUCCEEDED
+                @test solver.direct_cnt == 0 && solver.fallback_cnt == 0
+            end
+
+            @testset "Unconstrained (Rosenbrock, $algorithm)" for algorithm in ALGORITHMS
                 rosenbrock = ADModel(
                     x -> 100 * (x[2] - x[1]^2)^2 + (1 - x[1])^2, x -> eltype(x)[], [-1.2, 1.0], 0,
                 )
-                stats = madtrust(rosenbrock; opts...)
+                stats = madtrust(rosenbrock; opts..., algorithm)
                 @test stats.status == MadTrust.SOLVE_SUCCEEDED
                 @test stats.solution ≈ [1.0, 1.0] atol = 1.0e-6
             end

@@ -132,6 +132,14 @@ function initialize!(solver::TrustSolver{T}) where {T}
     solver.cg_iter = 0
     solver.cg_total = 0
     solver.n_trial = 0
+    solver.step_type = ' '
+    solver.direct_wait = 0
+    solver.alpha = zero(T)
+    solver.alpha_z = zero(T)
+    solver.del_w = zero(T)
+    solver.del_w_last = zero(T)
+    solver.direct_cnt = 0
+    solver.fallback_cnt = 0
     solver.feasibility = false
     solver.theta_min = T(1.0e-4) * max(one(T), norm(solver.c))
     solver.theta_ref = T(Inf)
@@ -145,9 +153,12 @@ function initialize!(solver::TrustSolver{T}) where {T}
     if !least_squares_multipliers!(solver) || norm(solver.y, Inf) > opt.constr_mult_init_max
         fill!(solver.y, zero(T))
     end
-    # The first step needs K_P with the scaling D at x₀, which is I when there is no bound.
-    if solver.nlb + solver.nub > 0
+    # A trust-region step at x₀ needs K_P with the scaling D at x₀, which is I when there is
+    # no bound. With algorithm = :direct, it is factorized when a trust-region step needs it.
+    solver.proj_ready = solver.nlb + solver.nub == 0
+    if !solver.proj_ready && opt.algorithm === :cg
         factorize_at_iterate!(solver) || return ERROR_IN_STEP_COMPUTATION
+        solver.proj_ready = true
     end
     return REGULAR
 end
@@ -201,13 +212,15 @@ function print_iter(solver::TrustSolver; options...)
     k = solver.cnt.k
     mod(k, 10) == 0 && @info(
         logger,
-        "iter    objective    inf_pr   inf_du inf_compl lg(mu) radius   ||d||   cg tr",
+        "iter    objective    inf_pr   inf_du inf_compl lg(mu) radius   ||d||   cg tr s",
     )
-    # iterations of the feasibility phase are marked with an r, as the restoration phase of Ipopt
+    # iterations of the feasibility phase are marked with an r, as the restoration phase of
+    # Ipopt. The last column is the type of the step: d (primal-dual), c (trust region), or
+    # f (trust region after a rejected primal-dual step).
     @info(
         logger,
         @sprintf(
-            "%4i%s% 10.7e %6.2e %6.2e %7.2e %5.1f %6.2e %6.2e %4i %2i",
+            "%4i%s% 10.7e %6.2e %6.2e %7.2e %5.1f %6.2e %6.2e %4i %2i %c",
             k,
             solver.feasibility ? "r" : " ",
             unpack_obj(solver.cb, solver.obj_val),
@@ -219,6 +232,7 @@ function print_iter(solver::TrustSolver; options...)
             solver.norm_d,
             solver.cg_iter,
             solver.n_trial,
+            solver.step_type,
         )
     )
     return
@@ -267,8 +281,22 @@ end
 function new_iterate!(solver::TrustSolver)
     eval_grad_f_wrapper!(solver, solver.f, solver.x)
     eval_jac_wrapper!(solver, solver.kkt_proj, solver.x)
+    solver.proj_ready = false
+    return ensure_projection!(solver)
+end
+
+"""
+    ensure_projection!(solver::TrustSolver)
+
+Factorize the projection matrix at the current iterate and estimate the multipliers by least
+squares, unless this is done already. A trust-region step needs both. After a primal-dual step
+(`direct.jl`), neither is done, and the multipliers are those of the step.
+"""
+function ensure_projection!(solver::TrustSolver)
+    solver.proj_ready && return REGULAR
     factorize_at_iterate!(solver) || return ERROR_IN_STEP_COMPUTATION
     update_multipliers!(solver)
+    solver.proj_ready = true
     return REGULAR
 end
 
@@ -323,6 +351,31 @@ function trust_step!(solver::TrustSolver{T}) where {T}
     return status
 end
 
+"""
+    regular_step!(solver::TrustSolver)
+
+One iteration on the barrier subproblem. With `algorithm = :direct`, try a primal-dual step
+(`direct_step!`), unless one was rejected in the last `bar_directinterval` iterations, and
+take a trust-region step when it is rejected. With `algorithm = :cg`, take a trust-region step.
+"""
+function regular_step!(solver::TrustSolver)
+    step_type = 'c'
+    if solver.opt.algorithm === :direct
+        if solver.direct_wait == 0
+            status = direct_step!(solver)
+            status === nothing || return status
+            step_type = 'f'
+        else
+            solver.direct_wait -= 1
+        end
+    end
+    status = ensure_projection!(solver)
+    status == REGULAR || return status
+    status = trust_step!(solver)
+    solver.step_type = step_type
+    return status
+end
+
 function trust_region!(solver::TrustSolver)
     cnt = solver.cnt
     while true
@@ -332,9 +385,10 @@ function trust_region!(solver::TrustSolver)
         status == REGULAR || return status
         if solver.feasibility
             status = feasibility_step!(solver)
+            solver.step_type = 'c'
         else
             @phase_region cnt :barrier_time update_barrier!(solver)
-            status = trust_step!(solver)
+            status = regular_step!(solver)
         end
         status == REGULAR || return status
         cnt.k += 1
