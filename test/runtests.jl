@@ -4,12 +4,12 @@ using MUMPS_seq_jll, OpenBLAS32_jll
 
 include("models.jl")
 
-# Instances of MadNLPTests (HS15 and the dense QP), without its dependency on MadNLP
+# HS15 and the dense QP of MadNLPTests, without its dependency on MadNLP
 module MadNLPTestsInstances
     import NLPModels, Random
     import LinearAlgebra: norm, I, mul!, dot
     const INSTANCES = joinpath(@__DIR__, "..", "..", "MadNLPTests", "src", "Instances")
-    include(joinpath(INSTANCES, "hs15.jl"))
+    include(joinpath(@__DIR__, "hs15.jl")) # MadNLPTests' hs15.jl needs MadNLP
     include(joinpath(INSTANCES, "dummy_qp.jl"))
 end
 
@@ -19,14 +19,14 @@ const ALGORITHMS = (:direct, :cg)
 
 @testset "MadTrust" begin
     @testset "Solver fields match the MadCore getters" begin
-        # every field of TrustSolver that MadCore knows has the same name as in MadNLPSolver
-        shared = intersect(Set(fieldnames(TrustSolver)), Set(MadTrust.MadCore.SOLVER_FIELDS))
-        for name in (
-                :x, :y, :zl, :zu, :xl, :xu, :f, :c, :jacl, :rhs, :d, :p, :_w1, :_w4, :kkt, :cb,
-                :cnt, :opt, :logger, :iterator, :status, :inf_pr, :inf_du, :inf_compl, :inf_compl_mu,
-                :mu, :tau, :alpha, :alpha_z, :del_w, :del_w_last,
-            )
-            @test name in shared
+        # MadCore generates a getter get_x(solver) for each name x in SOLVER_FIELDS, which
+        # reads the field of that name. TrustSolver has all of them except those below,
+        # whose getters MadCore never calls: it has no separate bound step (dx_lr, dx_ur),
+        # and its δ_c is delta_c, the regularization of the projection matrix.
+        missing_ok = (:dx_lr, :dx_ur, :del_c)
+        for name in MadTrust.MadCore.SOLVER_FIELDS
+            name in missing_ok && continue
+            @test hasfield(TrustSolver, name)
         end
     end
 

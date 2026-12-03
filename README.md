@@ -3,7 +3,8 @@
 An interior-point method with Byrd–Omojokun trust-region steps, built on `MadCore`'s
 callbacks, KKT systems and linear solvers. It follows Knitro's two interior algorithms:
 Interior/Direct (Waltz, Morales, Nocedal & Orban, 2006), the default, and Interior/CG (Byrd,
-Hribar & Nocedal, 1999). `MadCore` is its only dependency.
+Hribar & Nocedal, 1999). Besides the standard library, `MadCore` and `NLPModels` (a dependency of
+MadCore) are its only dependencies.
 
 MadTrust solves any `NLPModels.AbstractNLPModel`:
 ```

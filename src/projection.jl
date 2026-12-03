@@ -43,7 +43,7 @@ function set_projection_diagonal!(solver::TrustSolver{T}; scaling::Bool = true) 
         fill!(kkt.l_lower, zero(T))
         fill!(kkt.u_lower, zero(T))
     end
-    _set_aug_diagonal!(kkt)
+    set_aug_diagonal!(kkt)
     jac_scaled_row_norms!(kkt.du_diag, kkt, kkt.pr_diag)
     kkt.du_diag .= .-solver.delta_c .* clamp.(kkt.du_diag, eps(T), one(T))
     return

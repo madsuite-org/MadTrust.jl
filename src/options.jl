@@ -103,7 +103,7 @@ default_regularization(::Type{T}) where {T} =
     bar_maxrefactor::Int = 0
     bar_maxbacktrack::Int = 3
     bar_directinterval::Int = 1
-    # Regularization. MadCore's set_aug_diagonal! reads these two fields. With δ_c > 0, the
+    # Regularization. set_aug_diagonal!(kkt, solver) reads these two fields. With δ_c > 0, the
     # projection matrix [D⁻² Jᵀ; J -Δ_c] is quasi-definite (Δ_c = δ_c min(1, diag(JD²Jᵀ)),
     # set_projection_diagonal!): it has an LDLᵀ factorization in
     # any symmetric ordering, so a linear solver without pivoting (LDLFactorizations, cuDSS)

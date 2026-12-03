@@ -15,9 +15,17 @@ min  f(x)   s.t.   lcon ≤ c(x) ≤ ucon,   lvar ≤ x ≤ uvar
 module MadTrust
 
 import MadCore
-for name in MadCore.internal_names()
+for name in MadCore.public_names()
     @eval import MadCore: $name
 end
+# The internals of MadCore that MadTrust uses: timers and counters, and the linear-solver and
+# KKT functions outside MadCore's public API.
+import MadCore: @timed_region, @phase_region, _now, _reset_regions!, create_timer,
+    timer_flush!, attach_counters!, analyze!, improve!, is_inertia, solve_refine!,
+    mul_hess_blk!, is_valid, solve!
+import NLPModels: AbstractNLPModel
+import LinearAlgebra: axpy!, dot, mul!, norm
+import Printf: @sprintf
 
 export TrustSolver, TrustOptions, madtrust
 # MadTrust also exports what MadCore exports (linear solvers, solve!, ...).
@@ -29,6 +37,7 @@ end
 include("options.jl")
 include("structure.jl")
 include("projection.jl")
+include("kernels.jl")
 include("barrier.jl")
 include("normal.jl")
 include("tangential.jl")

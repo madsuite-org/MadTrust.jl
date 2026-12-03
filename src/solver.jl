@@ -256,7 +256,7 @@ function prepare_step!(solver::TrustSolver)
     eval_lag_hess_wrapper!(solver, solver.kkt, solver.x, solver.y)
     # pr_diag = Σ = Zl/(u - xl) + Zu/(xu - u) (plus the primal regularization), so that
     # mul_hess_blk! gives (W + Σ) t
-    _set_aug_diagonal!(solver.kkt, solver)
+    set_aug_diagonal!(solver.kkt, solver)
     normal_points!(solver)
     return
 end

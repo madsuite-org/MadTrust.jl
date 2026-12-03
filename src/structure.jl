@@ -97,7 +97,7 @@ mutable struct TrustSolver{
     p::KKTVec # right-hand side of the linear solves
     _w1::KKTVec # workspace of the iterative refinement
     _w2::KKTVec # solution of the projections
-    _w4::KKTVec # scratch space of MadCore's get_inf_pr_orig
+    _w4::KKTVec # scratch space of get_inf_pr_orig
 
     x_trial::PrimalVector{T, VT, VI}
     c_trial::VT
